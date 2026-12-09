@@ -211,8 +211,12 @@ def cmd_config(args: argparse.Namespace) -> int:
         if g_path.exists() and not args.force:
             sys.exit(f"Global config already exists: {g_path} (pass --force to overwrite)")
         g_path.parent.mkdir(parents=True, exist_ok=True)
+        fixer_starter = {k: v for k, v in BUILTIN_CONFIG["roles"]["fixer"].items() if k != "allowed_tools"}
         starter = {
-            "roles": BUILTIN_CONFIG["roles"],
+            "roles": {
+                "reviewer": BUILTIN_CONFIG["roles"]["reviewer"],
+                "fixer": fixer_starter,
+            },
             "loop": BUILTIN_CONFIG["loop"],
         }
         header = (

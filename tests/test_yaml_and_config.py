@@ -80,7 +80,7 @@ class TestDetectAndConfigLayers(unittest.TestCase):
             # Zero-config run stores runs under user-state dir (keeps repo clean)
             g_cfg = root / "global.yaml"
             g_cfg.write_text(
-                "roles:\n  reviewer:\n    model: global-reviewer\nloop:\n  max_review_rounds: 3\n",
+                "roles:\n  reviewer:\n    model: global-reviewer\n  fixer:\n    allowed_tools: []\nloop:\n  max_review_rounds: 3\n",
                 encoding="utf-8",
             )
             with mock.patch.dict(os.environ, {"AGENT_LOOP_CONFIG": str(g_cfg)}):
@@ -88,6 +88,7 @@ class TestDetectAndConfigLayers(unittest.TestCase):
                 self.assertEqual(zero_cfg.data["roles"]["reviewer"]["model"], "global-reviewer")
                 self.assertEqual(zero_cfg.sources["roles.reviewer.model"], "global")
                 self.assertEqual(zero_cfg.sources["verify_commands"], "auto")
+                self.assertIn("Bash(npm *)", zero_cfg.data["roles"]["fixer"]["allowed_tools"])
                 self.assertNotIn(str(repo / ".agent-loop"), str(zero_cfg.runs_dir()))
 
                 # Add project & local overrides + CLI override

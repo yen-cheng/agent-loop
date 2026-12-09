@@ -127,9 +127,12 @@ def load_resolved_config(
     if cli_overrides:
         _deep_merge(cfg, cli_overrides, "cli", sources)
 
-    # Resolve base_branch == "auto"
+    # Resolve base_branch == "auto" and empty allowed_tools fallback
     if cfg["project"].get("base_branch") in ("", "auto"):
         cfg["project"]["base_branch"] = profile.base_branch
+    if not cfg["roles"]["fixer"].get("allowed_tools"):
+        cfg["roles"]["fixer"]["allowed_tools"] = list(dict.fromkeys(BASE_FIXER_TOOLS + profile.extra_tools))
+        sources["roles.fixer.allowed_tools"] = "auto"
 
     return ResolvedConfig(
         data=cfg,
