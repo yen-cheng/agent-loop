@@ -22,6 +22,7 @@ class Finding:
     line: str = ""
     reason: str = ""
     fix: str = ""
+    source_role: str = ""
 
     @property
     def is_blocking(self) -> bool:
@@ -105,6 +106,7 @@ def parse_review_output(raw_text: str) -> ReviewReport:
                     line=str(item.get("line", "")).strip(),
                     reason=str(item.get("reason", "")).strip(),
                     fix=str(item.get("fix", "")).strip(),
+                    source_role=str(item.get("source_role", "")).strip(),
                 )
             )
         has_blocking = any(f.is_blocking for f in findings)
@@ -179,6 +181,59 @@ def select_findings(
     return chosen
 
 
+def merge_review_reports(role_reports: list[tuple[str, ReviewReport]]) -> ReviewReport:
+    """Merge 1..N reviewer reports into a single numbered ReviewReport (unanimous APPROVE required)."""
+    if len(role_reports) == 1:
+        role_name, rep = role_reports[0]
+        tagged = [
+            Finding(
+                id=idx,
+                severity=f.severity,
+                title=f.title,
+                file=f.file,
+                line=f.line,
+                reason=f.reason,
+                fix=f.fix,
+                source_role=f.source_role or role_name,
+            )
+            for idx, f in enumerate(rep.findings, start=1)
+        ]
+        return ReviewReport(verdict=rep.verdict, summary=rep.summary, findings=tagged, raw_text=rep.raw_text)
+
+    merged_findings: list[Finding] = []
+    summaries: list[str] = []
+    any_changes_requested = False
+    next_id = 1
+    for role_name, rep in role_reports:
+        if rep.verdict != "APPROVE":
+            any_changes_requested = True
+        if rep.summary:
+            summaries.append(f"[{role_name}] {rep.summary}")
+        for f in rep.findings:
+            if f.is_blocking:
+                any_changes_requested = True
+            merged_findings.append(
+                Finding(
+                    id=next_id,
+                    severity=f.severity,
+                    title=f.title,
+                    file=f.file,
+                    line=f.line,
+                    reason=f.reason,
+                    fix=f.fix,
+                    source_role=f.source_role or role_name,
+                )
+            )
+            next_id += 1
+
+    verdict = "CHANGES_REQUESTED" if any_changes_requested else "APPROVE"
+    return ReviewReport(
+        verdict=verdict,
+        summary="\n".join(summaries),
+        findings=merged_findings,
+    )
+
+
 def render_review_markdown(
     report: ReviewReport,
     round_num: int,
@@ -186,15 +241,20 @@ def render_review_markdown(
     rubric: str,
     adapter: str,
     model: str,
+    reviewers: list[str] | None = None,
 ) -> str:
-    header = "\n".join(
+    header_lines = [
+        "---",
+        f"run_id: {run_id}",
+        f"round: {round_num}",
+        f"rubric: {rubric}",
+        f"adapter: {adapter}",
+        f"model: {model}",
+    ]
+    if reviewers and len(reviewers) > 1:
+        header_lines.append(f"reviewers: [{', '.join(reviewers)}]")
+    header_lines.extend(
         [
-            "---",
-            f"run_id: {run_id}",
-            f"round: {round_num}",
-            f"rubric: {rubric}",
-            f"adapter: {adapter}",
-            f"model: {model}",
             f"verdict: {report.verdict}",
             f"blocker_count: {report.blocker_count}",
             f"major_count: {report.major_count}",
@@ -202,7 +262,7 @@ def render_review_markdown(
         ]
     )
     lines = [
-        header,
+        "\n".join(header_lines),
         "",
         f"# Review Report — Round {round_num} (`{report.verdict}`)",
         "",
@@ -215,10 +275,12 @@ def render_review_markdown(
     else:
         lines.append("## Findings")
         lines.append("")
+        multi = bool(reviewers and len(reviewers) > 1)
         for f in report.findings:
             loc = f"`{f.file}`" + (f":{f.line}" if f.line else "") if f.file else ""
             loc_str = f" — {loc}" if loc else ""
-            lines.append(f"### #{f.id} [{f.severity}] {f.title}{loc_str}")
+            role_tag = f" ({f.source_role})" if (multi and f.source_role) else ""
+            lines.append(f"### #{f.id} [{f.severity}]{role_tag} {f.title}{loc_str}")
             if f.reason:
                 lines.append(f"- **Reason**: {f.reason}")
             if f.fix:
@@ -233,8 +295,9 @@ def format_findings_for_fixer(findings: list[Finding]) -> str:
     chunks: list[str] = []
     for f in findings:
         loc = f"{f.file}:{f.line}" if f.line else f.file
+        role_note = f" ({f.source_role})" if f.source_role else ""
         chunks.append(
-            f"#{f.id} [{f.severity}] {f.title}\n"
+            f"#{f.id} [{f.severity}]{role_note} {f.title}\n"
             f"  Location: {loc or '(see report)'}\n"
             f"  Reason  : {f.reason}\n"
             f"  Fix     : {f.fix}"

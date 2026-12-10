@@ -15,11 +15,18 @@ from .config import (
     format_config_report,
     global_config_path,
     load_resolved_config,
+    resolve_pipeline,
 )
 from .defaults import BUILTIN_CONFIG, BUILTIN_RUBRICS
 from .detect import detect_repo
 from .report import parse_id_selection
-from .runner import execute_fix_from_run, execute_loop, execute_review_only, find_latest_run_dir
+from .runner import (
+    execute_fix_from_run,
+    execute_loop,
+    execute_resume,
+    execute_review_only,
+    find_latest_run_dir,
+)
 from .yaml_mini import dump_yaml
 
 DEFAULT_SKILL_TARGET = Path.home() / ".gemini" / "config" / "skills" / "agent-loop" / "SKILL.md"
@@ -107,7 +114,25 @@ def cmd_run(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
     )
     print(f"\n[DONE] status={outcome.status} rounds={outcome.rounds_completed} dir={outcome.run_dir}")
-    if outcome.status in ("APPROVE", "DRY_RUN"):
+    if outcome.status in ("APPROVE", "PAUSED", "DRY_RUN"):
+        return 0
+    return 2 if outcome.status == "BLOCKED" else 1
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    resolved = load_resolved_config(cwd=args.cwd, cli_overrides=_build_cli_overrides(args))
+    _apply_model_shortcuts(resolved.data, args)
+    if args.run_id:
+        run_dir = resolved.runs_dir() / args.run_id
+    else:
+        found = find_latest_run_dir(resolved)
+        if not found:
+            sys.exit(f"ERROR: No previous runs found in {resolved.runs_dir()}.")
+        run_dir = found
+
+    outcome = execute_resume(resolved=resolved, run_dir=run_dir, dry_run=args.dry_run)
+    print(f"\n[DONE] status={outcome.status} rounds={outcome.rounds_completed} dir={outcome.run_dir}")
+    if outcome.status in ("APPROVE", "PAUSED", "DRY_RUN"):
         return 0
     return 2 if outcome.status == "BLOCKED" else 1
 
@@ -234,10 +259,16 @@ def cmd_config(args: argparse.Namespace) -> int:
 
 def cmd_check(args: argparse.Namespace) -> int:
     resolved = load_resolved_config(cwd=args.cwd)
+    stages = resolve_pipeline(resolved)
+    roles = resolved.data.get("roles") or {}
     print(f"agent-loop v{__version__}")
     print(f"Repo      : {resolved.profile.repo_root} (stacks: {', '.join(resolved.profile.stacks) or 'generic'})")
-    print(f"Reviewer  : {resolved.data['roles']['reviewer']['adapter']} ({resolved.data['roles']['reviewer']['model']})")
-    print(f"Fixer     : {resolved.data['roles']['fixer']['adapter']} ({resolved.data['roles']['fixer']['model']})")
+    pipe_str = " -> ".join(f"{s['name']}({s['type']})" for s in stages)
+    print(f"Pipeline  : {pipe_str}")
+    print("Roles     :")
+    for rname, rcfg in sorted(roles.items()):
+        if isinstance(rcfg, dict):
+            print(f"  - {rname:<18} {rcfg.get('adapter', 'claude-cli')} ({rcfg.get('model', 'default')})")
     print(f"Verify    : {resolved.data.get('verify_commands') or '(none)'}")
     print("\nAdapters:")
     for name, adapter in ADAPTERS.items():
@@ -308,9 +339,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_fix.add_argument("--no-rereview", action="store_true", help="Skip re-review after verification passes")
     p_fix.set_defaults(func=cmd_fix)
 
+    p_res = sub.add_parser("resume", help="Resume a multi-stage pipeline paused at a human gate")
+    _add_common_run_flags(p_res)
+    p_res.add_argument("--run", dest="run_id", default=None, help="Specific run ID (default: latest)")
+    p_res.set_defaults(func=cmd_resume)
+
     p_init = sub.add_parser("init", help="Create a lightweight project config (.agent-loop.yaml)")
     p_init.add_argument("--cwd", type=Path, default=None, help="Target repository directory")
-    p_init.add_argument("--preset", choices=["light", "standard", "full-spec"], default="standard")
+    p_init.add_argument("--preset", choices=["light", "standard", "multi-review", "full-spec"], default="standard")
     p_init.add_argument("--local", action="store_true", help="Save privately under ~/.config/agent-loop/projects/")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing config")
     p_init.set_defaults(func=cmd_init)

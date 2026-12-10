@@ -12,7 +12,7 @@ from unittest import mock
 
 from agent_loop.adapters import AdapterRequest, AdapterResult, QuotaExceededError
 from agent_loop.config import load_resolved_config
-from agent_loop.runner import VerifyResult, execute_fix_from_run, execute_loop, execute_review_only
+from agent_loop.runner import VerifyResult, execute_fix_from_run, execute_loop, execute_resume, execute_review_only
 
 
 class FakeAdapter:
@@ -170,6 +170,104 @@ class TestRunnerStateMachine(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm2:
                 cli.main(["run", "--cwd", str(repo), "--mode", "diff", "--dry-run"])
             self.assertEqual(cm2.exception.code, 0)
+
+    def test_multi_role_pipeline_with_human_gate_resume_and_parallel_reviewers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = (Path(tmp) / "multi-stage-repo").resolve()
+            repo.mkdir()
+            (repo / "arch-role.md").write_text("Write concise tech specs only.\n", encoding="utf-8")
+            (repo / ".agent-loop.yaml").write_text(
+                """
+verify_commands: [echo ok]
+roles:
+  architect:
+    adapter: claude-cli
+    model: opus
+    prompt_file: arch-role.md
+  code_reviewer:
+    adapter: codex-cli
+    model: gpt-6.2-sol
+    read_only: true
+    rubric: code-review
+  security_reviewer:
+    adapter: gemini-cli
+    model: gemini-pro
+    read_only: true
+    rubric: security
+  coder:
+    adapter: claude-cli
+    model: sonnet
+    resume_session: true
+pipeline:
+  - run: architect
+    prompt: "Draft spec"
+  - gate: "Confirm spec before coding"
+  - name: dual-review
+    type: review_loop
+    reviewers: [code_reviewer, security_reviewer]
+    fixer: coder
+    verify: true
+    max_rounds: 2
+""",
+                encoding="utf-8",
+            )
+
+            claude_adapter = FakeAdapter(
+                "claude-cli",
+                [
+                    ("Spec drafted.", "sid-arch"),
+                    ("Fixed XSS issue.", "sid-coder"),
+                ],
+            )
+            codex_adapter = FakeAdapter(
+                "codex-cli",
+                [
+                    _review_json("APPROVE", [{"id": 1, "severity": "Nit", "title": "Clean code", "file": "a.ts", "line": "1", "reason": "ok", "fix": ""}]),
+                    _review_json("APPROVE", []),
+                ],
+            )
+            gemini_adapter = FakeAdapter(
+                "gemini-cli",
+                [
+                    _review_json("CHANGES_REQUESTED", [{"id": 1, "severity": "Blocker", "title": "XSS bug", "file": "ui.ts", "line": "12", "reason": "unescaped", "fix": "escape"}]),
+                    _review_json("APPROVE", []),
+                ],
+            )
+            reg = {
+                "claude-cli": claude_adapter,
+                "codex-cli": codex_adapter,
+                "gemini-cli": gemini_adapter,
+            }
+
+            with mock.patch.dict(os.environ, {"AGENT_LOOP_CONFIG": str(Path(tmp) / "missing.yaml")}):
+                resolved = load_resolved_config(cwd=repo)
+
+            # Phase 1: runs architect, then pauses cleanly at human gate
+            paused = execute_loop(
+                resolved=resolved,
+                adapter_registry=reg,
+                verify_runner=lambda _c, _d: VerifyResult(ok=True, summary="ok", log=""),
+            )
+            self.assertEqual(paused.status, "PAUSED")
+            self.assertIn("Confirm spec", paused.paused_message)
+            self.assertEqual(len(claude_adapter.calls), 1)
+            self.assertIn("Write concise tech specs only.", claude_adapter.calls[0].prompt)
+            self.assertEqual(len(codex_adapter.calls), 0)
+
+            # Phase 2: resume runs parallel reviewers (codex APPROVE + gemini Blocker -> merged CHANGES_REQUESTED) -> coder fixes -> both APPROVE
+            done = execute_resume(
+                resolved=resolved,
+                run_dir=paused.run_dir,
+                adapter_registry=reg,
+                verify_runner=lambda _c, _d: VerifyResult(ok=True, summary="ok", log=""),
+            )
+            self.assertEqual(done.status, "APPROVE")
+            self.assertEqual(done.rounds_completed, 2)
+            self.assertEqual(len(codex_adapter.calls), 2)
+            self.assertEqual(len(gemini_adapter.calls), 2)
+            self.assertEqual(len(claude_adapter.calls), 2)
+            self.assertIn("XSS bug", claude_adapter.calls[1].prompt)
+            self.assertNotIn("Clean code", claude_adapter.calls[1].prompt)
 
 
 if __name__ == "__main__":

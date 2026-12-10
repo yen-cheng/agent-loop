@@ -163,10 +163,128 @@ def load_rubric_text(rubric_ref: str, repo_root: Path) -> str:
     )
 
 
+def get_role_config(resolved: ResolvedConfig, role_name: str, default_read_only: bool = False) -> dict[str, Any]:
+    """Return an effective role dict with auto-detected tools and fallback inheritance."""
+    roles = resolved.data.get("roles") or {}
+    if role_name not in roles or not isinstance(roles[role_name], dict):
+        known = ", ".join(sorted(roles))
+        raise ValueError(f"Unknown role '{role_name}'. Configured roles: {known}")
+    cfg = copy.deepcopy(roles[role_name])
+    cfg.setdefault("adapter", "codex-cli" if default_read_only else "claude-cli")
+    cfg.setdefault("read_only", default_read_only)
+    if not cfg.get("read_only") and not cfg.get("allowed_tools"):
+        cfg["allowed_tools"] = list(dict.fromkeys(BASE_FIXER_TOOLS + resolved.profile.extra_tools))
+    # Custom claude-cli roles inherit global/fixer quota fallback unless explicitly disabled
+    if cfg.get("adapter") == "claude-cli" and "fallback" not in cfg:
+        default_fb = (roles.get("fixer") or {}).get("fallback")
+        if isinstance(default_fb, dict):
+            cfg["fallback"] = copy.deepcopy(default_fb)
+    return cfg
+
+
+def load_role_prompt_text(role_cfg: dict[str, Any], repo_root: Path) -> str:
+    """Load optional prompt_file + inline prompt for a custom role."""
+    parts: list[str] = []
+    pf = str(role_cfg.get("prompt_file", "")).strip()
+    if pf:
+        candidates = [
+            Path(pf).expanduser(),
+            repo_root / pf,
+            GLOBAL_CONFIG_DIR / "roles" / pf,
+        ]
+        found = next((c for c in candidates if c.exists() and c.is_file()), None)
+        if not found:
+            raise FileNotFoundError(f"Role prompt_file '{pf}' not found.")
+        parts.append(found.read_text(encoding="utf-8").strip())
+    inline = str(role_cfg.get("prompt", "")).strip()
+    if inline:
+        parts.append(inline)
+    return "\n\n".join(parts)
+
+
+def resolve_pipeline(resolved: ResolvedConfig) -> list[dict[str, Any]]:
+    """Normalize configured pipeline stages; defaults to classic v0.1 2-role review_loop when omitted."""
+    raw_pipeline = resolved.data.get("pipeline") or []
+    default_max_rounds = int(resolved.data["loop"].get("max_review_rounds", 2))
+    if not raw_pipeline:
+        return [
+            {
+                "name": "review-fix",
+                "type": "review_loop",
+                "reviewers": ["reviewer"],
+                "fixer": "fixer",
+                "verify": True,
+                "max_rounds": default_max_rounds,
+                "parallel": True,
+            }
+        ]
+
+    stages: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_pipeline, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Pipeline stage #{idx} must be a mapping, got {type(item).__name__}")
+        st = copy.deepcopy(item)
+        # Support concise shorthands: `- run: architect`, `- gate: "Confirm spec"`, `- verify: true`
+        if "type" not in st:
+            if "run" in st:
+                st["type"] = "run"
+                st.setdefault("role", st.pop("run"))
+            elif "reviewers" in st or "reviewer" in st:
+                st["type"] = "review_loop"
+            elif "gate" in st:
+                st["type"] = "gate"
+                gate_val = st.pop("gate")
+                if isinstance(gate_val, str) and gate_val.lower() not in ("human", "true"):
+                    st.setdefault("message", gate_val)
+            elif "verify" in st:
+                st["type"] = "verify"
+                verify_val = st.pop("verify")
+                if isinstance(verify_val, list):
+                    st.setdefault("commands", verify_val)
+            else:
+                raise ValueError(f"Pipeline stage #{idx} is missing `type` (run | review_loop | verify | gate).")
+
+        stype = str(st["type"]).strip()
+        if stype == "run":
+            role = str(st.get("role", "")).strip()
+            if not role:
+                raise ValueError(f"Pipeline `run` stage #{idx} requires `role`.")
+            st.setdefault("name", role)
+            st.setdefault("verify", False)
+        elif stype == "review_loop":
+            revs = st.get("reviewers")
+            if revs is None and st.get("reviewer"):
+                revs = [st["reviewer"]]
+            elif isinstance(revs, str):
+                revs = [revs]
+            if not revs:
+                revs = ["reviewer"]
+            st["reviewers"] = [str(r) for r in revs]
+            st.setdefault("fixer", "fixer")
+            st.setdefault("verify", True)
+            st.setdefault("max_rounds", default_max_rounds)
+            st.setdefault("parallel", True)
+            st.setdefault("name", f"review-loop-{idx}")
+        elif stype == "verify":
+            st.setdefault("name", f"verify-{idx}")
+        elif stype == "gate":
+            st.setdefault("name", f"human-gate-{idx}")
+            st.setdefault("message", "Human confirmation required before continuing pipeline.")
+        else:
+            raise ValueError(f"Unsupported pipeline stage type '{stype}' in stage #{idx}.")
+        stages.append(st)
+    return stages
+
+
 def format_config_report(resolved: ResolvedConfig) -> str:
+    roles = sorted((resolved.data.get("roles") or {}).keys())
+    stages = resolve_pipeline(resolved)
+    stage_summary = " -> ".join(f"{s['name']}({s['type']})" for s in stages)
     lines: list[str] = [
         f"Repo       : {resolved.profile.repo_root}",
         f"Stacks     : {', '.join(resolved.profile.stacks) or 'generic'}",
+        f"Roles ({len(roles)})  : {', '.join(roles)}",
+        f"Pipeline   : {stage_summary}",
         f"Runs Dir   : {resolved.runs_dir()}",
         "Config Files:",
     ]
@@ -192,28 +310,78 @@ def build_init_yaml(profile: RepoProfile, preset: str = "standard") -> str:
     max_rounds = 1 if preset == "light" else 2
     tools = list(dict.fromkeys(BASE_FIXER_TOOLS + profile.extra_tools))
 
-    doc: dict[str, Any] = {
-        "project": {
-            "name": profile.name,
-            "base_branch": profile.base_branch,
-            "context_files": profile.context_files,
-            "risk_profile": "Pragmatic calibration: only flag real bugs, regressions, or security risks as Blocker/Major.",
-        },
-        "mode": mode,
-        "verify_commands": profile.verify_commands,
-        "roles": {
-            "reviewer": {
-                "rubric": "code-review",
+    if preset == "multi-review":
+        doc: dict[str, Any] = {
+            "project": {
+                "name": profile.name,
+                "base_branch": profile.base_branch,
+                "context_files": profile.context_files,
+                "risk_profile": "Pragmatic calibration: only flag real bugs, regressions, or security risks as Blocker/Major.",
             },
-            "fixer": {
-                "allowed_tools": tools,
+            "mode": "diff",
+            "verify_commands": profile.verify_commands,
+            "roles": {
+                "code_reviewer": {
+                    "adapter": "codex-cli",
+                    "model": "gpt-6.2-sol",
+                    "effort": "medium",
+                    "read_only": True,
+                    "rubric": "code-review",
+                },
+                "security_reviewer": {
+                    "adapter": "claude-cli",
+                    "model": "sonnet",
+                    "read_only": True,
+                    "rubric": "security",
+                },
+                "ux_reviewer": {
+                    "adapter": "codex-cli",
+                    "model": "gpt-6.2-sol",
+                    "effort": "low",
+                    "read_only": True,
+                    "rubric": "pdm-ux",
+                },
+                "fixer": {
+                    "adapter": "claude-cli",
+                    "model": "sonnet",
+                    "resume_session": True,
+                    "allowed_tools": tools,
+                },
             },
-        },
-        "loop": {
-            "max_review_rounds": max_rounds,
-            "max_verify_retries": 2,
-        },
-    }
+            "pipeline": [
+                {
+                    "name": "multi-perspective-review",
+                    "type": "review_loop",
+                    "reviewers": ["code_reviewer", "security_reviewer", "ux_reviewer"],
+                    "fixer": "fixer",
+                    "verify": True,
+                    "max_rounds": 2,
+                }
+            ],
+        }
+    else:
+        doc = {
+            "project": {
+                "name": profile.name,
+                "base_branch": profile.base_branch,
+                "context_files": profile.context_files,
+                "risk_profile": "Pragmatic calibration: only flag real bugs, regressions, or security risks as Blocker/Major.",
+            },
+            "mode": mode,
+            "verify_commands": profile.verify_commands,
+            "roles": {
+                "reviewer": {
+                    "rubric": "code-review",
+                },
+                "fixer": {
+                    "allowed_tools": tools,
+                },
+            },
+            "loop": {
+                "max_review_rounds": max_rounds,
+                "max_verify_retries": 2,
+            },
+        }
     header = (
         "# agent-loop project configuration (overrides ~/.config/agent-loop/config.yaml)\n"
         "# Only project-specific settings are needed here; run `agent-loop config --show` to inspect merged values.\n\n"

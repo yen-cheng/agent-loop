@@ -6,6 +6,9 @@ import json
 import unittest
 
 from agent_loop.report import (
+    Finding,
+    ReviewReport,
+    merge_review_reports,
     parse_id_selection,
     parse_review_output,
     render_review_markdown,
@@ -67,6 +70,34 @@ Summary line here.
         md = render_review_markdown(report, round_num=1, run_id="r1", rubric="security", adapter="codex-cli", model="m")
         self.assertIn("verdict: CHANGES_REQUESTED", md)
         self.assertIn("### #1 [Blocker] Missing auth check on admin route", md)
+
+    def test_merge_multiple_reviewers(self) -> None:
+        r1 = ReviewReport(
+            verdict="APPROVE",
+            summary="Code looks clean.",
+            findings=[Finding(id=1, severity="Nit", title="Minor style")],
+        )
+        r2 = ReviewReport(
+            verdict="CHANGES_REQUESTED",
+            summary="Found SQLi.",
+            findings=[Finding(id=1, severity="Blocker", title="Unsanitized SQL", file="db.py", line="19")],
+        )
+        merged = merge_review_reports([("code_reviewer", r1), ("security_reviewer", r2)])
+        self.assertEqual(merged.verdict, "CHANGES_REQUESTED")
+        self.assertEqual([f.id for f in merged.findings], [1, 2])
+        self.assertEqual(merged.findings[0].source_role, "code_reviewer")
+        self.assertEqual(merged.findings[1].source_role, "security_reviewer")
+        md = render_review_markdown(
+            merged,
+            round_num=1,
+            run_id="r2",
+            rubric="code-review, security",
+            adapter="codex-cli, claude-cli",
+            model="m1, m2",
+            reviewers=["code_reviewer", "security_reviewer"],
+        )
+        self.assertIn("reviewers: [code_reviewer, security_reviewer]", md)
+        self.assertIn("(security_reviewer) Unsanitized SQL", md)
 
 
 if __name__ == "__main__":

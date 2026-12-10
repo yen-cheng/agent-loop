@@ -183,33 +183,39 @@ def _fmt_scalar(val: Any) -> str:
     return s
 
 
+def _dump_kv(key: str, val: Any, indent: int, first_prefix: str = "") -> list[str]:
+    pad = " " * indent
+    lead = first_prefix if first_prefix else pad
+    if isinstance(val, dict):
+        if not val:
+            return [f"{lead}{key}: {{}}"]
+        return [f"{lead}{key}:", dump_yaml(val, indent + 2)]
+    if isinstance(val, list):
+        if not val:
+            return [f"{lead}{key}: []"]
+        # Use compact inline list for short lists of simple scalars
+        if all(not isinstance(x, (dict, list)) for x in val) and len(val) <= 4 and all(len(str(x)) <= 24 for x in val):
+            inner = ", ".join(_fmt_scalar(x) for x in val)
+            return [f"{lead}{key}: [{inner}]"]
+        lines = [f"{lead}{key}:"]
+        for item in val:
+            if isinstance(item, dict) and item:
+                items = list(item.items())
+                fk, fv = items[0]
+                lines.extend(_dump_kv(fk, fv, indent + 4, first_prefix=f"{pad}  - "))
+                for sk, sv in items[1:]:
+                    lines.extend(_dump_kv(sk, sv, indent + 4))
+            else:
+                lines.append(f"{pad}  - {_fmt_scalar(item)}")
+        return lines
+    return [f"{lead}{key}: {_fmt_scalar(val)}"]
+
+
 def dump_yaml(data: dict[str, Any], indent: int = 0) -> str:
     """Serialize a dict/list structure into clean, readable YAML."""
     out: list[str] = []
-    pad = " " * indent
     for key, val in data.items():
-        if isinstance(val, dict):
-            if not val:
-                out.append(f"{pad}{key}: {{}}")
-            else:
-                out.append(f"{pad}{key}:")
-                out.append(dump_yaml(val, indent + 2))
-        elif isinstance(val, list):
-            if not val:
-                out.append(f"{pad}{key}: []")
-            else:
-                out.append(f"{pad}{key}:")
-                for item in val:
-                    if isinstance(item, dict):
-                        items = list(item.items())
-                        first_k, first_v = items[0]
-                        out.append(f"{pad}  - {first_k}: {_fmt_scalar(first_v)}")
-                        for sub_k, sub_v in items[1:]:
-                            out.append(f"{pad}    {sub_k}: {_fmt_scalar(sub_v)}")
-                    else:
-                        out.append(f"{pad}  - {_fmt_scalar(item)}")
-        else:
-            out.append(f"{pad}{key}: {_fmt_scalar(val)}")
+        out.extend(_dump_kv(key, val, indent))
     return "\n".join(out)
 
 

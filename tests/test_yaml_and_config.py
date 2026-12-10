@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_loop.config import load_resolved_config
+from agent_loop.config import build_init_yaml, load_resolved_config, resolve_pipeline
 from agent_loop.detect import detect_repo
 from agent_loop.yaml_mini import dump_yaml, parse_yaml, read_frontmatter, update_frontmatter_file
 
@@ -111,6 +111,45 @@ class TestDetectAndConfigLayers(unittest.TestCase):
                 self.assertEqual(resolved.data["loop"]["max_review_rounds"], 4)
                 self.assertEqual(resolved.sources["loop.max_review_rounds"], "cli")
                 self.assertEqual(resolved.runs_dir(), repo / ".agent-loop" / "runs")
+
+    def test_multi_review_preset_and_pipeline_shorthands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = (Path(tmp) / "multi-demo").resolve()
+            repo.mkdir()
+            profile = detect_repo(repo)
+            yaml_str = build_init_yaml(profile, preset="multi-review")
+            (repo / ".agent-loop.yaml").write_text(yaml_str, encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"AGENT_LOOP_CONFIG": str(Path(tmp) / "missing.yaml")}):
+                resolved = load_resolved_config(cwd=repo)
+            stages = resolve_pipeline(resolved)
+            self.assertEqual(len(stages), 1)
+            self.assertEqual(stages[0]["type"], "review_loop")
+            self.assertEqual(stages[0]["reviewers"], ["code_reviewer", "security_reviewer", "ux_reviewer"])
+
+            # Verify concise shorthands: `- run:` and `- gate:`
+            shorthand = """
+roles:
+  architect:
+    adapter: claude-cli
+    model: opus
+  coder:
+    adapter: claude-cli
+    model: sonnet
+pipeline:
+  - run: architect
+  - gate: "Approve design"
+  - run: coder
+    verify: true
+"""
+            (repo / ".agent-loop.yaml").write_text(shorthand, encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_LOOP_CONFIG": str(Path(tmp) / "missing.yaml")}):
+                resolved2 = load_resolved_config(cwd=repo)
+            stages2 = resolve_pipeline(resolved2)
+            self.assertEqual([s["type"] for s in stages2], ["run", "gate", "run"])
+            self.assertEqual(stages2[0]["role"], "architect")
+            self.assertEqual(stages2[1]["message"], "Approve design")
+            self.assertIs(stages2[2]["verify"], True)
 
 
 if __name__ == "__main__":

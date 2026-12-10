@@ -46,6 +46,7 @@ BUILTIN_CONFIG: dict[str, Any] = {
         "max_verify_retries": 2,
         "on_limit_exceeded": "escalate_to_user",
     },
+    "pipeline": [],
 }
 
 REVIEW_JSON_SCHEMA: dict[str, Any] = {
