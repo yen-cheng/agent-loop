@@ -194,6 +194,7 @@ def run_review_once(
     file_prefix: str = "",
     task_id: str | None = None,
     paths: list[str] | None = None,
+    role_sessions: dict[str, str] | None = None,
     dry_run: bool = False,
     adapter_registry: dict[str, AgentAdapter] | None = None,
 ) -> tuple[ReviewReport, str, str, str]:
@@ -232,17 +233,22 @@ def run_review_once(
 
     suffix = f"-{_safe_slug(role_name)}" if role_name != "reviewer" else ""
     raw_file = run_dir / f"{file_prefix}round-{round_num:02d}-review{suffix}.raw.txt"
+    resume_enabled = bool(reviewer_cfg.get("resume_session", False))
+    prior_sid = (role_sessions or {}).get(role_name, "") if resume_enabled else ""
     req = AdapterRequest(
         prompt=prompt,
         cwd=resolved.profile.repo_root,
         role_cfg=reviewer_cfg,
         read_only=True,
+        session_id=prior_sid,
         output_file=raw_file,
         json_schema=REVIEW_JSON_SCHEMA,
         dry_run=dry_run,
         label=f"{role_name}-R{round_num}",
     )
     res = invoke_with_fallback(req, adapter_registry=adapter_registry)
+    if resume_enabled and role_sessions is not None and (res.session_id or prior_sid):
+        role_sessions[role_name] = res.session_id or prior_sid
     model = str(reviewer_cfg.get("model", ""))
 
     if dry_run:
@@ -270,6 +276,7 @@ def run_review_panel(
     parallel: bool = True,
     task_id: str | None = None,
     paths: list[str] | None = None,
+    role_sessions: dict[str, str] | None = None,
     dry_run: bool = False,
     adapter_registry: dict[str, AgentAdapter] | None = None,
 ) -> ReviewReport:
@@ -286,6 +293,7 @@ def run_review_panel(
             file_prefix=file_prefix,
             task_id=task_id,
             paths=paths,
+            role_sessions=role_sessions,
             dry_run=dry_run,
             adapter_registry=adapter_registry,
         )
@@ -437,6 +445,7 @@ def execute_review_only(
     stage = _default_review_stage(resolved)
     reviewers = list(stage["reviewers"])
     run_dir = _create_run_dir(resolved)
+    role_sessions: dict[str, str] = {}
     report = run_review_panel(
         resolved=resolved,
         run_dir=run_dir,
@@ -446,6 +455,7 @@ def execute_review_only(
         parallel=bool(stage.get("parallel", True)),
         task_id=task_id,
         paths=paths,
+        role_sessions=role_sessions,
         dry_run=dry_run,
         adapter_registry=adapter_registry,
     )
@@ -458,7 +468,7 @@ def execute_review_only(
         "fixer_role": str(stage.get("fixer", "fixer")),
         "rounds_completed": 1,
         "fixer_session_id": "",
-        "role_sessions": {},
+        "role_sessions": role_sessions,
         "status": "DRY_RUN" if dry_run else report.verdict,
     }
     _save_meta(run_dir, meta)
@@ -531,6 +541,7 @@ def execute_fix_from_run(
         return LoopOutcome(status="FIXED", run_dir=run_dir, rounds_completed=cur_round, last_report=report)
 
     next_round = cur_round + 1
+    role_sessions: dict[str, str] = dict(meta.get("role_sessions") or {})
     next_report = run_review_panel(
         resolved=resolved,
         run_dir=run_dir,
@@ -539,9 +550,11 @@ def execute_fix_from_run(
         reviewer_roles=reviewers,
         task_id=task_id,
         paths=paths,
+        role_sessions=role_sessions,
         dry_run=dry_run,
         adapter_registry=adapter_registry,
     )
+    meta["role_sessions"] = role_sessions
     meta["rounds_completed"] = next_round
     meta["status"] = next_report.verdict
     _save_meta(run_dir, meta)
@@ -662,9 +675,11 @@ def _execute_pipeline_from(
                     parallel=parallel,
                     task_id=task_id,
                     paths=paths,
+                    role_sessions=role_sessions,
                     dry_run=dry_run,
                     adapter_registry=adapter_registry,
                 )
+                meta["role_sessions"] = role_sessions
                 last_report = report
                 total_rounds += 1
                 meta["rounds_completed"] = total_rounds

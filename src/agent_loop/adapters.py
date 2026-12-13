@@ -171,6 +171,23 @@ class ClaudeCliAdapter:
         return AdapterResult(text=text, session_id=new_sid, adapter=self.name)
 
 
+def _extract_codex_thread_id(stdout: str) -> str:
+    """Extract thread/session UUID from `codex exec --json` JSONL stdout."""
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(ev, dict):
+            tid = ev.get("thread_id") or ev.get("session_id")
+            if isinstance(tid, str) and tid.strip():
+                return tid.strip()
+    return ""
+
+
 class CodexCliAdapter:
     name = "codex-cli"
 
@@ -190,23 +207,39 @@ class CodexCliAdapter:
         effort = str(req.role_cfg.get("effort", "medium"))
         sandbox = "read-only" if req.read_only else "workspace-write"
         out_path = req.output_file
+        resume_enabled = bool(req.role_cfg.get("resume_session", False))
+        resuming = resume_enabled and bool(req.session_id)
 
         schema_tmp: Path | None = None
         try:
-            cmd = [
-                binary,
-                "exec",
-                "-m",
-                model,
-                "-c",
-                f'model_reasoning_effort="{effort}"',
-                "-s",
-                sandbox,
-                "-C",
-                str(req.cwd),
-            ]
-            if req.role_cfg.get("ephemeral", req.read_only):
-                cmd.append("--ephemeral")
+            if resuming:
+                cmd = [
+                    binary,
+                    "exec",
+                    "resume",
+                    "-m",
+                    model,
+                    "-c",
+                    f'model_reasoning_effort="{effort}"',
+                    "--json",
+                ]
+            else:
+                cmd = [
+                    binary,
+                    "exec",
+                    "-m",
+                    model,
+                    "-c",
+                    f'model_reasoning_effort="{effort}"',
+                    "-s",
+                    sandbox,
+                    "-C",
+                    str(req.cwd),
+                ]
+                if resume_enabled:
+                    cmd.append("--json")
+                elif req.role_cfg.get("ephemeral", req.read_only):
+                    cmd.append("--ephemeral")
             if req.json_schema and req.role_cfg.get("use_schema", True):
                 fd, tmp_name = tempfile.mkstemp(prefix="agent-loop-schema-", suffix=".json")
                 os.close(fd)
@@ -216,11 +249,14 @@ class CodexCliAdapter:
             if out_path:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 cmd.extend(["-o", str(out_path)])
-            cmd.append(req.prompt)
+            if resuming:
+                cmd.extend([req.session_id, req.prompt])
+            else:
+                cmd.append(req.prompt)
 
             proc = _run_subprocess(cmd, cwd=req.cwd, dry_run=req.dry_run)
             if req.dry_run:
-                return AdapterResult(text="[DRY RUN: codex-cli]", adapter=self.name, dry_run=True)
+                return AdapterResult(text="[DRY RUN: codex-cli]", session_id=req.session_id, adapter=self.name, dry_run=True)
 
             if proc.returncode != 0:
                 combined = (proc.stdout + proc.stderr).lower()
@@ -230,8 +266,9 @@ class CodexCliAdapter:
                     f"Codex CLI exited with code {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:800]}"
                 )
 
+            new_sid = _extract_codex_thread_id(proc.stdout) if resume_enabled else ""
             text = out_path.read_text(encoding="utf-8") if out_path and out_path.exists() else proc.stdout
-            return AdapterResult(text=text, adapter=self.name)
+            return AdapterResult(text=text, session_id=new_sid or req.session_id, adapter=self.name)
         finally:
             if schema_tmp and schema_tmp.exists():
                 schema_tmp.unlink()

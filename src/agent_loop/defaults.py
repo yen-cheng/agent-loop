@@ -23,6 +23,7 @@ BUILTIN_CONFIG: dict[str, Any] = {
             "lightweight_model": "gpt-6-sol",
             "rubric": "code-review",
             "ephemeral": True,
+            "resume_session": False,
             "use_schema": True,
         },
         "fixer": {
